@@ -25,6 +25,10 @@ otherwise.
   local binary is copied across; otherwise install kerdr on it first, or point
   `HERDR_REMOTE_BINARY` at a kerdr binary built for it.
 * Windows is not built or released, and Windows remote hosts are refused.
+* Shell panes keep the prompt on the top line, with each command's output
+  below it, newest first, under a line with the time it finished, green if
+  it worked and red if it failed, and the command.
+  `terminal.pinned_prompt = false` turns it off.
 
 
 
