@@ -474,6 +474,30 @@ pub struct ScreenTextCell {
     pub graphemes: Vec<u32>,
 }
 
+/// A row followed through scrolling and reflow. libghostty keeps tracked
+/// references valid after their terminal is freed, so this may outlive it.
+#[derive(Debug)]
+pub struct TrackedRow {
+    raw: ffi::GhosttyTrackedGridRef,
+}
+
+// SAFETY: the tracked ref is only read through the owning terminal, which is Send.
+unsafe impl Send for TrackedRow {}
+
+impl Drop for TrackedRow {
+    fn drop(&mut self) {
+        // SAFETY: each tracked ref is owned by exactly one TrackedRow.
+        unsafe { ffi::ghostty_tracked_grid_ref_free(self.raw) };
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledScreenCell {
+    pub wide: CellWide,
+    pub graphemes: Vec<u32>,
+    pub style: CellStyle,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenTextRow {
     pub cells: Vec<ScreenTextCell>,
@@ -1279,6 +1303,73 @@ impl Terminal {
             let _ = ffi::ghostty_terminal_grid_ref_track(terminal, target, &mut self.tracked_row);
         }
         (result == ffi::GhosttyResult_GHOSTTY_SUCCESS).then_some(point.y as usize)
+    }
+
+    /// Starts following the cursor's row through scrolling and reflow.
+    pub fn track_cursor_row(&mut self) -> Result<TrackedRow, Error> {
+        let cursor_y = self.cursor_y()?;
+        let point = ffi::GhosttyPoint {
+            tag: ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_ACTIVE,
+            value: ffi::GhosttyPointValue {
+                coordinate: ffi::GhosttyPointCoordinate {
+                    x: 0,
+                    y: u32::from(cursor_y),
+                },
+            },
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: self.raw is live and `raw` is a valid out pointer.
+        unsafe {
+            ffi::ghostty_terminal_grid_ref_track(self.raw, point, &mut raw).into_result()?;
+        }
+        Ok(TrackedRow { raw })
+    }
+
+    /// The tracked row's screen row now, or `None` once it has been erased.
+    pub fn tracked_screen_row(&self, row: &TrackedRow) -> Option<usize> {
+        let mut point = ffi::GhosttyPointCoordinate::default();
+        // SAFETY: the tracked ref stays live until `row` is dropped.
+        let result = unsafe {
+            ffi::ghostty_tracked_grid_ref_point(
+                row.raw,
+                ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_SCREEN,
+                &mut point,
+            )
+        };
+        (result == ffi::GhosttyResult_GHOSTTY_SUCCESS).then_some(point.y as usize)
+    }
+
+    /// One screen row's cells with their styles, and whether the row wraps
+    /// onto the next.
+    pub fn screen_row_styled_cells(
+        &self,
+        row: u32,
+        cells: &mut Vec<StyledScreenCell>,
+    ) -> Result<bool, Error> {
+        cells.clear();
+        if row as usize >= self.total_rows()? {
+            return Ok(false);
+        }
+        let cols = self.cols()?;
+        let mut grid_ref = self.grid_ref(ghostty_screen_point(0, row))?;
+        let (soft_wrapped, _) = grid_ref_wrap_state(&grid_ref)?;
+        for x in 0..cols {
+            grid_ref.x = x;
+            let mut style = ffi::GhosttyStyle {
+                size: mem::size_of::<ffi::GhosttyStyle>(),
+                ..Default::default()
+            };
+            // SAFETY: grid_ref points at a live cell and style is a valid out pointer.
+            unsafe {
+                ffi::ghostty_grid_ref_style(&grid_ref, &mut style).into_result()?;
+            }
+            cells.push(StyledScreenCell {
+                wide: grid_ref_wide(&grid_ref)?,
+                graphemes: grid_ref_graphemes(&grid_ref)?,
+                style: style.into(),
+            });
+        }
+        Ok(soft_wrapped)
     }
 
     pub fn screen_cell(&self, x: u16, y: u32) -> Result<(CellWide, Vec<u32>), Error> {

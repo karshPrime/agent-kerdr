@@ -18,6 +18,7 @@ use crate::protocol::CellData;
 
 #[cfg(test)]
 mod migration_tests;
+mod pinned_render;
 #[cfg(windows)]
 mod windows_recent_fallback;
 
@@ -35,8 +36,9 @@ use super::{
     osc::{
         current_transient_default_color_owner, parse_reported_cwd,
         restore_host_terminal_theme_if_needed, write_host_terminal_theme_selective,
-        AgentOscStateTracker, DefaultColorEvent, DefaultColorEventTracker, DefaultColorOscTracker,
-        DefaultColorQuery, DefaultColorTrackedEvent, OscDebugTracker, ProgramStatusQuery,
+        AgentOscStateTracker, CommandMarkEvent, CommandMarkTracker, DefaultColorEvent,
+        DefaultColorEventTracker, DefaultColorOscTracker, DefaultColorQuery,
+        DefaultColorTrackedEvent, OscDebugTracker, ProgramStatusQuery,
     },
     xtgettcap::{C1XtgettcapQueryTracker, C1XtgettcapResponse},
 };
@@ -220,6 +222,8 @@ pub(crate) struct GhosttyPaneCore {
     pub child_default_background_changed: bool,
     pub osc_debug_tracker: OscDebugTracker,
     pub agent_osc_state: AgentOscStateTracker,
+    command_marks: CommandMarkTracker,
+    command_history: super::pinned_prompt::CommandHistory,
     decscusr_tracker: DecscusrTracker,
     cursor_settle_state: CursorPositionSettleState,
     windows_powershell_prompt_cwd_reporting: bool,
@@ -1278,6 +1282,8 @@ impl GhosttyPaneTerminal {
                 child_default_background_changed: false,
                 osc_debug_tracker: OscDebugTracker::default(),
                 agent_osc_state: AgentOscStateTracker::default(),
+                command_marks: CommandMarkTracker::default(),
+                command_history: super::pinned_prompt::CommandHistory::default(),
                 decscusr_tracker: DecscusrTracker::default(),
                 cursor_settle_state: CursorPositionSettleState::default(),
                 windows_powershell_prompt_cwd_reporting: false,
@@ -1482,6 +1488,7 @@ impl GhosttyPaneTerminal {
         core.c1_xtgettcap_tracker.observe(bytes);
         let c1_xtgettcap_responses = core.c1_xtgettcap_tracker.drain_pending();
         core.decscusr_tracker.observe(bytes);
+        core.command_marks.observe(bytes);
         let in_progress_default_color_event = core.default_color_event_tracker.in_progress_event();
         let ordered_events = core
             .default_color_event_tracker
@@ -1498,6 +1505,12 @@ impl GhosttyPaneTerminal {
                     .take_status_queries()
                     .into_iter()
                     .map(OrderedTerminalEvent::ProgramStatus),
+            )
+            .chain(
+                core.command_marks
+                    .drain_pending()
+                    .into_iter()
+                    .map(OrderedTerminalEvent::CommandMark),
             )
             .collect();
         let program_status_reports = core.agent_osc_state.take_status_reports();
@@ -1642,6 +1655,10 @@ impl GhosttyPaneTerminal {
                     };
                     terminal_responses
                         .push([PROGRAM_STATUS_REPLY_PREFIX, terminator].concat().into());
+                }
+                OrderedTerminalEvent::CommandMark(event) => {
+                    terminal_responses.extend(libghostty_responses);
+                    core.command_history.apply(event.mark, &mut core.terminal);
                 }
             }
         }
@@ -2096,7 +2113,15 @@ impl GhosttyPaneTerminal {
     pub fn cursor_state(&self) -> Option<TerminalCursorState> {
         let mut core = self.core.lock().ok()?;
         let current = current_cursor_state(&mut core);
-        effective_cursor_state(&mut core, current)
+        let cursor = effective_cursor_state(&mut core, current)?;
+        Some(match pinned_render::pinned_cursor_line(&core) {
+            None => cursor,
+            Some(Some(line)) => TerminalCursorState { y: line, ..cursor },
+            Some(None) => TerminalCursorState {
+                visible: false,
+                ..cursor
+            },
+        })
     }
 
     pub fn synchronized_output_active(&self) -> bool {
@@ -2229,6 +2254,10 @@ impl GhosttyPaneTerminal {
         if require_any_motion && !core.terminal.mode_get(MODE_MOUSE_ANY_MOTION).ok()? {
             return None;
         }
+        let position = match pinned_render::terminal_mouse_position(&core, position) {
+            Some(mapped) => mapped?,
+            None => position,
+        };
         let (mut encoder, (x, y)) = ghostty_mouse_encoder_for_terminal(&core.terminal, position)?;
         event.set_position(x, y);
         encoder
@@ -2374,6 +2403,8 @@ impl GhosttyPaneTerminal {
         self.core
             .lock()
             .ok()
+            // Links are found by terminal position, which a pinned view reorders.
+            .filter(|core| !pinned_render::pinned_view_active(core))
             .and_then(|core| {
                 core.terminal
                     .viewport_link_regions(col, u32::from(row), resolve)
@@ -2390,10 +2421,11 @@ impl GhosttyPaneTerminal {
     }
 
     pub(crate) fn link_target_at(&self, col: u16, row: u16) -> Option<crate::ghostty::LinkTarget> {
-        self.core
-            .lock()
-            .ok()?
-            .terminal
+        let core = self.core.lock().ok()?;
+        if pinned_render::pinned_view_active(&core) {
+            return None;
+        }
+        core.terminal
             .viewport_link_target(col, u32::from(row))
             .ok()
             .flatten()
@@ -2410,6 +2442,7 @@ impl GhosttyPaneTerminal {
         self.core
             .lock()
             .ok()
+            .filter(|core| !pinned_render::pinned_view_active(core))
             .and_then(|mut core| ghostty_visible_hyperlinks(&mut core, area).ok())
             .unwrap_or_default()
     }
@@ -2457,6 +2490,9 @@ impl GhosttyPaneTerminal {
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
             .unwrap_or(false)
         {
+            return;
+        }
+        if pinned_render::render_pinned(&mut core, frame, area, show_cursor) {
             return;
         }
         let host_theme = core.host_terminal_theme;
@@ -2581,6 +2617,9 @@ impl GhosttyPaneTerminal {
                     .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
                     .unwrap_or(false)
                 {
+                    return TerminalDirtyPatchOutcome::Fallback;
+                }
+                if pinned_render::pinned_view_active(&core) {
                     return TerminalDirtyPatchOutcome::Fallback;
                 }
                 #[cfg(test)]
@@ -3189,6 +3228,9 @@ fn ghostty_extract_selection(
     core: &mut GhosttyPaneCore,
     selection: &crate::selection::Selection,
 ) -> Result<String, crate::ghostty::Error> {
+    if let Some(text) = pinned_render::extract_selection(core, selection) {
+        return text;
+    }
     let ((start_row, start_col), (end_row, end_col)) = selection.ordered_cells();
     core.terminal
         .read_text_screen((start_col, start_row), (end_col, end_row), false)
@@ -3425,33 +3467,37 @@ fn ghostty_cell_style(
     {
         style = style.underline_color(underline_color);
     }
+    style.add_modifier(ghostty_modifiers(&basic.style))
+}
+
+fn ghostty_modifiers(style: &crate::ghostty::CellStyle) -> Modifier {
     let mut modifiers = Modifier::empty();
-    if basic.style.bold {
+    if style.bold {
         modifiers |= Modifier::BOLD;
     }
-    if basic.style.italic {
+    if style.italic {
         modifiers |= Modifier::ITALIC;
     }
-    if basic.style.faint {
+    if style.faint {
         modifiers |= Modifier::DIM;
     }
-    if basic.style.blink {
+    if style.blink {
         modifiers |= Modifier::SLOW_BLINK;
     }
-    if basic.style.underlined {
+    if style.underlined {
         modifiers |= Modifier::UNDERLINED;
     }
-    if basic.style.strikethrough {
+    if style.strikethrough {
         modifiers |= Modifier::CROSSED_OUT;
     }
-    modifiers = crate::protocol::modifier_with_underline_style(modifiers, basic.style.underline);
-    style.add_modifier(modifiers)
+    crate::protocol::modifier_with_underline_style(modifiers, style.underline)
 }
 
 enum OrderedTerminalEvent {
     Color(DefaultColorTrackedEvent),
     C1(C1XtgettcapResponse),
     ProgramStatus(ProgramStatusQuery),
+    CommandMark(CommandMarkEvent),
 }
 
 impl OrderedTerminalEvent {
@@ -3460,6 +3506,7 @@ impl OrderedTerminalEvent {
             Self::Color(event) => event.end_offset,
             Self::C1(response) => response.end_offset,
             Self::ProgramStatus(query) => query.end_offset,
+            Self::CommandMark(event) => event.end_offset,
         }
     }
 }

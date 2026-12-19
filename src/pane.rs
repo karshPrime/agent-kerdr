@@ -30,6 +30,9 @@ mod cursor;
 mod input;
 mod kitty_keyboard;
 mod osc;
+pub(crate) mod pinned_prompt;
+#[cfg(unix)]
+mod shell_integration;
 mod state;
 mod terminal;
 mod xtgettcap;
@@ -2457,6 +2460,14 @@ impl PaneRuntime {
         cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
         apply_pane_terminal_env(&mut cmd);
         apply_pane_launch_env(&mut cmd, launch_env);
+        #[cfg(unix)]
+        if pinned_prompt::is_enabled() {
+            shell_integration::apply(
+                &mut cmd,
+                &pane_shell(shell_config.default_shell),
+                shell_mode_uses_login_shell(shell_config.mode, ShellLaunchTarget::current()),
+            );
+        }
         Self::spawn_command_builder(
             pane_id,
             rows,

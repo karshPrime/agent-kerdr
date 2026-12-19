@@ -484,6 +484,142 @@ impl OscStreamCollector {
     }
 }
 
+/// A shell integration mark: OSC 133 prompt and command boundaries, and the
+/// command line the shell reports with OSC 633;E.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CommandMark {
+    PromptStart,
+    CommandLine(String),
+    CommandStart,
+    CommandFinished {
+        exit_code: Option<i32>,
+    },
+    /// The whole screen was erased (ED 2) or the terminal reset (RIS).
+    ScreenCleared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CommandMarkEvent {
+    pub(super) end_offset: usize,
+    pub(super) mark: CommandMark,
+}
+
+/// Command lines are typed by the user but still untrusted pane output; cap them.
+const COMMAND_LINE_MAX_CHARS: usize = 512;
+
+#[derive(Debug, Default)]
+pub(super) struct CommandMarkTracker {
+    collector: OscStreamCollector,
+    erase: ScreenEraseState,
+    pending: Vec<CommandMarkEvent>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum ScreenEraseState {
+    #[default]
+    Ground,
+    Escape,
+    Csi {
+        param: Option<u16>,
+        plain: bool,
+    },
+}
+
+impl CommandMarkTracker {
+    pub(super) fn observe(&mut self, bytes: &[u8]) {
+        let pending = &mut self.pending;
+        self.collector.observe(bytes, |body, end_offset, _| {
+            if let Some(mark) = parse_command_mark(body) {
+                pending.push(CommandMarkEvent { end_offset, mark });
+            }
+        });
+        for (index, byte) in bytes.iter().enumerate() {
+            if self.observe_erase_byte(*byte) {
+                self.pending.push(CommandMarkEvent {
+                    end_offset: index + 1,
+                    mark: CommandMark::ScreenCleared,
+                });
+            }
+        }
+    }
+
+    /// Returns true on the final byte of `CSI 2 J` or `ESC c`.
+    fn observe_erase_byte(&mut self, byte: u8) -> bool {
+        let (next, cleared) = match (self.erase, byte) {
+            (_, 0x1b) => (ScreenEraseState::Escape, false),
+            (ScreenEraseState::Escape, b'[') => (
+                ScreenEraseState::Csi {
+                    param: None,
+                    plain: true,
+                },
+                false,
+            ),
+            (ScreenEraseState::Escape, b'c') => (ScreenEraseState::Ground, true),
+            (ScreenEraseState::Csi { param, plain }, b'0'..=b'9') => (
+                ScreenEraseState::Csi {
+                    param: Some(
+                        param
+                            .unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add(u16::from(byte - b'0')),
+                    ),
+                    plain,
+                },
+                false,
+            ),
+            (ScreenEraseState::Csi { param, .. }, 0x20..=0x3f) => (
+                ScreenEraseState::Csi {
+                    param,
+                    plain: false,
+                },
+                false,
+            ),
+            (ScreenEraseState::Csi { param, plain }, 0x40..=0x7e) => (
+                ScreenEraseState::Ground,
+                byte == b'J' && plain && param == Some(2),
+            ),
+            (ScreenEraseState::Csi { .. }, _) => (self.erase, false),
+            _ => (ScreenEraseState::Ground, false),
+        };
+        self.erase = next;
+        cleared
+    }
+
+    pub(super) fn drain_pending(&mut self) -> Vec<CommandMarkEvent> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+fn parse_command_mark(body: &[u8]) -> Option<CommandMark> {
+    if let Some(command_line) = body.strip_prefix(b"633;E;") {
+        let text = String::from_utf8_lossy(command_line);
+        let command_line = text
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .take(COMMAND_LINE_MAX_CHARS)
+            .collect::<String>();
+        return Some(CommandMark::CommandLine(command_line.trim().to_owned()));
+    }
+    let rest = body.strip_prefix(b"133;")?;
+    let (action, options) = match rest.iter().position(|byte| *byte == b';') {
+        Some(separator) => (&rest[..separator], &rest[separator + 1..]),
+        None => (rest, &[][..]),
+    };
+    match action {
+        b"A" | b"N" => Some(CommandMark::PromptStart),
+        b"C" => Some(CommandMark::CommandStart),
+        b"D" => {
+            let exit_code = options
+                .split(|byte| *byte == b';')
+                .next()
+                .and_then(|code| std::str::from_utf8(code).ok())
+                .and_then(|code| code.parse().ok());
+            Some(CommandMark::CommandFinished { exit_code })
+        }
+        _ => None,
+    }
+}
+
 /// Maximum retained string length for agent OSC title and progress payloads.
 /// Title text is untrusted model output; cap it to bound memory and log size.
 const AGENT_OSC_MAX_CHARS: usize = 256;
@@ -902,6 +1038,29 @@ pub(super) fn restore_host_terminal_theme_if_needed(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screen_erase_and_reset_are_marked_across_reads() {
+        use super::*;
+        let input = b"a\x1b[2Jb\x1b[?2J\x1b[1;2J\x1b[J\x1b[3J\x1bc";
+        for chunk_size in [1, 2, 5, input.len()] {
+            let mut tracker = CommandMarkTracker::default();
+            let mut ends = Vec::new();
+            let mut consumed = 0;
+            for chunk in input.chunks(chunk_size) {
+                tracker.observe(chunk);
+                ends.extend(
+                    tracker
+                        .drain_pending()
+                        .into_iter()
+                        .filter(|event| event.mark == CommandMark::ScreenCleared)
+                        .map(|event| consumed + event.end_offset),
+                );
+                consumed += chunk.len();
+            }
+            assert_eq!(ends, [5, input.len()], "chunk size {chunk_size}");
+        }
+    }
+
     #[test]
     fn bulk_osc_scans_match_bytewise_state_and_response_offsets() {
         use super::*;

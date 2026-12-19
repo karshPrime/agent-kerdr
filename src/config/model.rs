@@ -260,6 +260,8 @@ pub struct TerminalConfig {
     pub new_cwd: NewTerminalCwdConfig,
     /// Render Kitty graphics in compatible outer terminals. Default: true.
     pub kitty_graphics: Option<bool>,
+    /// Keep the shell prompt on the top line with output below it, newest first. Default: true.
+    pub pinned_prompt: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

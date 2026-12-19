@@ -482,6 +482,12 @@
           "type": "boolean",
           "default": "true",
           "description": "Render pane images in Kitty graphics-compatible outer terminals. Applications use the standard Kitty graphics protocol through pane terminal output; the external socket pane-overlay API is no longer available. Set false to disable graphics rendering. Restart the server or reattach the client after changing it. In remote sessions, server configuration controls Kitty graphics parsing while local client configuration controls outer-terminal output."
+        },
+        {
+          "key": "terminal.pinned_prompt",
+          "type": "boolean",
+          "default": "true",
+          "description": "Keep the shell prompt on the top line with each command's output below it, newest first, under a line showing when the command finished, coloured by whether it worked, and the command. Works with zsh, fish and non-login bash; full-screen programs are unaffected. Turning it off applies at once; new panes pick up turning it on."
         }
       ]
     },

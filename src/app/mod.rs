@@ -407,6 +407,7 @@ impl App {
     ) -> std::io::Result<Self> {
         let prefix_keys = config.prefix_keys();
         crate::kitty_graphics::set_enabled(config.kitty_graphics_enabled());
+        crate::pane::pinned_prompt::set_enabled(config.pinned_prompt_enabled());
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(crate::render_signal::RenderSignal::new());
@@ -948,6 +949,10 @@ impl App {
                 "session.startup_per_agent_delay_ms changes require restarting Herdr; kept current setting"
                     .into(),
             );
+        }
+
+        if !invalid_section("terminal") {
+            crate::pane::pinned_prompt::set_enabled(config.pinned_prompt_enabled());
         }
 
         let graphics_config_valid = !invalid_section("terminal")

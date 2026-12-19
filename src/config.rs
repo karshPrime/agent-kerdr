@@ -102,6 +102,10 @@ impl Config {
             .unwrap_or(true)
     }
 
+    pub fn pinned_prompt_enabled(&self) -> bool {
+        self.terminal.pinned_prompt.unwrap_or(true)
+    }
+
     pub fn prefix_keys(&self) -> Vec<(KeyCode, KeyModifiers)> {
         self.validated_keybinds().1
     }

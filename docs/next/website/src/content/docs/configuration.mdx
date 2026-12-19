@@ -550,6 +550,23 @@ The legacy `experimental.kitty_graphics` setting remains accepted for existing c
 
 Changing this setting requires restarting the affected Herdr server or reattaching the client. In remote sessions, the server's setting controls Kitty graphics parsing, while the local client's setting controls output to the outer terminal.
 
+## Pinned prompt
+
+Shell panes keep the prompt on the top line. You type at the top, and each command's output appears underneath it, newest first, so older output moves down until it runs off the bottom. Scroll to reach it again. Above each command's output, after a blank line, is a line showing when the command finished, then `$` and the command. The time is green if the command worked and red if it failed. A full-screen program such as vim leaves just that line behind when it exits. Clearing the screen, with `clear`, `reset` or Ctrl+L, clears these too and leaves only the prompt.
+
+Only the drawing changes. The shell, its line editor and every program still see an ordinary terminal, so tab completion, history search and other shell keys work as before, and full-screen programs such as vim and less take over the pane as usual and hand it back when they quit. Programs that read the mouse, such as `fzf --height` behind Ctrl+R, stay pinned, and clicks reach them on the line they drew.
+
+Herdr learns where prompts and commands begin from shell integration marks (OSC 133). New zsh, fish and non-login bash panes (bash 4.4 or later) load a small integration after the user's own startup files. It hands the last exit status on to the user's own prompt, although in bash, `PIPESTATUS` seen from `PROMPT_COMMAND` holds only that last status rather than one per command in the pipeline. Other shells, older bash such as the 3.2 that macOS ships, and shells that emit no marks, are drawn as an ordinary terminal. Mouse selections copy the rows as drawn. Links in a pinned pane are not clickable, and copy mode moves through the terminal's own order.
+
+To turn it off:
+
+```toml
+[terminal]
+pinned_prompt = false
+```
+
+Turning it off redraws open panes at once. Turning it on applies to panes opened afterwards.
+
 ## Agent session restore
 
 Herdr resumes supported Agent conversations after a server restart by default:

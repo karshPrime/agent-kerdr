@@ -120,6 +120,11 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Render pane images in Kitty graphics-compatible outer terminals.
 # kitty_graphics = true
 
+# Keep the shell prompt on the top line, with each command's output below it,
+# newest first. Needs zsh, fish, or non-login bash; full-screen programs are
+# unaffected. Turning it off takes effect at once; new panes pick up turning it on.
+# pinned_prompt = true
+
 [update]
 # Update channel used by background version checks and `herdr update`.
 # Stable builds default to "stable". Windows preview builds default to "preview"
